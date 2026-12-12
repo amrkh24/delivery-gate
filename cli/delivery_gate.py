@@ -94,6 +94,8 @@ PLACEHOLDER = re.compile(r"(?i)(example|sample|dummy|placeholder|changeme|your[_
 SECRET_WORDS = ("password", "key", "secret", "token", "private", "akia",
                 "server=", "data source=", "mongodb")
 SECRET_WORDS_BYTES = re.compile(rb"(?i)password|key|secret|token|private|akia|server=|data source=|mongodb")
+# A line with no quoted value and none of the unquoted secret shapes cannot match.
+SECRET_LINE_SHAPE = re.compile(r"""['"]|AKIA|AccountKey|SharedAccessKey|Server=|Data Source=|mongodb|BEGIN [A-Z ]*PRIVATE KEY""")
 
 
 def could_hold_secret(text):
@@ -562,15 +564,15 @@ def stream_blobs(repo, shas, deadline):
 
 
 def load_history_cache(path):
-    """{sha: [labels]} from an earlier run, so a blob is never scanned twice."""
+    """{sha: [[label, key, value], ...]} from an earlier run, so a blob is read once."""
     if not path:
         return {}
     try:
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        if data.get("version") == 1 and isinstance(data.get("scanned"), dict):
-            return dict((sha, list(labels)) for sha, labels in data["scanned"].items())
-    except (OSError, ValueError, AttributeError):
+        if data.get("version") == 2 and isinstance(data.get("scanned"), dict):
+            return dict((sha, [list(entry) for entry in entries]) for sha, entries in data["scanned"].items())
+    except (OSError, ValueError, AttributeError, TypeError):
         pass
     return {}
 
@@ -581,14 +583,56 @@ def save_history_cache(path, scanned):
     try:
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({"version": 1, "scanned": scanned}, fh)
+            json.dump({"version": 2, "scanned": scanned}, fh)
         os.replace(tmp, path)
     except OSError:
         pass
 
 
+def head_blobs(repo, deadline):
+    """The object ids of the files in HEAD, to say whether a secret is still there."""
+    try:
+        proc = subprocess.run(["git", "-C", repo, "ls-tree", "-r", "HEAD"],
+                              capture_output=True, text=True, errors="ignore",
+                              timeout=max(1.0, deadline - time.monotonic()))
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    out = set()
+    if proc.returncode == 0:
+        for line in proc.stdout.splitlines():
+            parts = line.split("\t", 1)[0].split(" ")
+            if len(parts) >= 3 and parts[1] == "blob":
+                out.add(parts[2])
+    return out
+
+
+def redacted(value):
+    """A short form of a matched secret: enough to recognise it, not enough to use it."""
+    value = " ".join(value.split())
+    if len(value) <= 6:
+        return value[:2] + "*" * max(0, len(value) - 2)
+    if len(value) <= 12:
+        return value[:4] + "*" * max(1, len(value) - 6) + value[-2:]
+    return value[:6] + "******" + value[-2:]
+
+
+def history_finding(entry):
+    count = entry["count"]
+    paths = sorted(entry["paths"])
+    shown = ", ".join(paths[:3]) + (", and %d more" % (len(paths) - 3) if len(paths) > 3 else "")
+    detail = ("The same value appears in %s place(s) of the history, in %s file(s): %s. "
+              "Still in HEAD: %s. Redacted: %s"
+              % (format(count, ","), format(len(paths), ","), shown,
+                 "yes" if entry["in_head"] else "no", entry["preview"]))
+    return finding("secrets_history", 9, "critical",
+                   "Secret in the git history: %s x%s %s#%s" % (entry["label"], format(count, ","),
+                                                               entry["preview"][:6], entry["key"][:4]),
+                   "(git history)", 0, detail,
+                   "Rotate it. Deleting the line does not un-leak it.")
+
+
 def check_secrets_history(root, deadline=None, cache_path=None):
-    """Scan every version of every file in the history, once each.
+    """Scan every version of every file in the history, once each, and group the hits.
 
     Reading the patches commit by commit reads the same line again for every
     commit it survives in, and on a long history that is the whole cost of the
@@ -596,6 +640,9 @@ def check_secrets_history(root, deadline=None, cache_path=None):
     once, through one git cat-file stream, and the patterns are the ones the
     working tree is scanned with. Blobs over HISTORY_MAX_BLOB and binary files
     are skipped, and the report says how many.
+
+    One secret is usually the same secret in every commit that carried it, so
+    the hits are grouped by the matched value and reported once with a count.
     """
     repo = git_root(root)
     if not repo:
@@ -603,10 +650,25 @@ def check_secrets_history(root, deadline=None, cache_path=None):
     if deadline is None:
         deadline = time.monotonic() + HISTORY_SECONDS
     out = CheckResult()
+    hits = {}
+    head = set()
+
+    def record(label, value, sha, path):
+        key = hashlib.sha1(value.encode("utf-8", "ignore")).hexdigest()[:16]
+        entry = hits.get(key)
+        if entry is None:
+            entry = hits[key] = {"key": key, "label": label, "preview": redacted(value),
+                                 "count": 0, "paths": set(), "in_head": False}
+        entry["count"] += 1
+        entry["paths"].add(path)
+        if sha in head:
+            entry["in_head"] = True
+
     try:
         objects = history_objects(repo, deadline)
         if objects is None:
             return None
+        head = head_blobs(repo, deadline)
         sizes = history_blob_sizes(repo, [sha for sha, _ in objects], deadline)
         paths = {}
         for sha, path in objects:
@@ -626,24 +688,17 @@ def check_secrets_history(root, deadline=None, cache_path=None):
         known = [sha for sha in wanted if sha in cache]
         todo = [sha for sha in wanted if sha not in cache]
         for sha in known:
-            if len(out) >= HISTORY_MAX_FINDINGS:
-                break
-            for label in cache[sha]:
-                out.append(finding("secrets_history", 9, "critical",
-                                   "Secret in the git history: " + label,
-                                   "(git history)", 0,
-                                   "A committed secret is leaked from the moment it was pushed.",
-                                   "Rotate it. Deleting the line does not un-leak it."))
+            for entry in cache[sha]:
+                if len(entry) >= 3:
+                    record(entry[0], entry[2], sha, paths.get(sha, ""))
         scanned = {}
         total = len(todo)
         done = 0
-        if total and len(out) < HISTORY_MAX_FINDINGS:
+        if total:
             for sha, data in stream_blobs(repo, todo, deadline):
-                if len(out) >= HISTORY_MAX_FINDINGS:
-                    break
                 done += 1
                 PROGRESS.step(done, total, "file versions")
-                labels = []
+                found = []
                 if b"\0" not in data[:8192]:
                     # Only a line holding one of the keywords can match, so the scan
                     # jumps between those lines instead of walking every line.
@@ -655,27 +710,29 @@ def check_secrets_history(root, deadline=None, cache_path=None):
                         lines_done.add(start)
                         end = data.find(b"\n", match.end())
                         line = data[start:end if end >= 0 else len(data)].decode("utf-8", "ignore")
-                        if PLACEHOLDER.search(line) or not could_hold_secret(line):
+                        if not SECRET_LINE_SHAPE.search(line) or PLACEHOLDER.search(line):
                             continue
                         for label, pattern in SECRET_PATTERNS:
-                            if pattern.search(line):
-                                labels.append(label)
-                                out.append(finding("secrets_history", 9, "critical",
-                                                   "Secret in the git history: " + label,
-                                                   "(git history)", 0,
-                                                   "A committed secret is leaked from the moment it was pushed.",
-                                                   "Rotate it. Deleting the line does not un-leak it."))
+                            hit = pattern.search(line)
+                            if hit:
+                                value = " ".join(hit.group(0).split())
+                                found.append([label, hashlib.sha1(value.encode("utf-8", "ignore")).hexdigest()[:16], value])
                                 break
-                        if len(out) >= HISTORY_MAX_FINDINGS:
-                            break
-                scanned[sha] = labels
-        # Keep the cache to what this history still holds, and to what was scanned.
+                for label, key, value in found:
+                    record(label, value, sha, paths.get(sha, ""))
+                scanned[sha] = found
         merged = dict((sha, cache[sha]) for sha in known)
         merged.update(scanned)
         save_history_cache(cache_path, merged)
-        out.summary = ("%s file version(s) in the history: %s read this run, %s already known, "
+        ordered = sorted(hits.values(), key=lambda e: (-e["count"], e["label"], e["preview"]))
+        for entry in ordered[:HISTORY_MAX_FINDINGS]:
+            out.append(history_finding(entry))
+        places = sum(e["count"] for e in hits.values())
+        out.summary = ("%s place(s) with a secret in the history, %s distinct secret(s); "
+                       "%s file version(s) in the history, %s read this run, %s already known, "
                        "%s over the 1 MB limit skipped, %s binary skipped"
-                       % (format(len(wanted), ","), format(len(scanned), ","), format(len(known), ","),
+                       % (format(places, ","), format(len(hits), ","), format(len(wanted), ","),
+                          format(len(scanned), ","), format(len(known), ","),
                           format(skipped_big, ","), format(skipped_binary, ",")))
     except (OSError, subprocess.SubprocessError):
         out.note = "the git history scan hit its %d second limit, so part of the history was not read" % HISTORY_SECONDS
@@ -1260,6 +1317,8 @@ def build_items(scan):
             if found:
                 status = STATUS_FAIL
                 ev = "%d finding(s): %s" % (len(found), found[0]["title"])
+                if summary:
+                    ev += " | " + summary
             elif reason and reason != "not a git repository":
                 status, ev = STATUS_NOTRUN, reason
             elif summary:
