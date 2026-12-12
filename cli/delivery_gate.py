@@ -16,6 +16,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 VERSION = "1.0.0"
@@ -87,6 +88,20 @@ SECRET_PATTERNS = [
     ("mongo uri", re.compile(r"mongodb(\+srv)?://[^\s:'\"]+:[^\s@'\"]+@")),
 ]
 PLACEHOLDER = re.compile(r"(?i)(example|sample|dummy|placeholder|changeme|your[_-]|xxx+|<[A-Z_]+>|\$\{)")
+# Every SECRET_PATTERN needs one of these words on the line, so this cheap test
+# keeps the patterns off the lines that cannot match. It has to stay a superset:
+# a word missing here would hide a finding.
+SECRET_WORDS = ("password", "key", "secret", "token", "private", "akia",
+                "server=", "data source=", "mongodb")
+SECRET_WORDS_BYTES = re.compile(rb"(?i)password|key|secret|token|private|akia|server=|data source=|mongodb")
+
+
+def could_hold_secret(text):
+    low = text.lower()
+    for word in SECRET_WORDS:
+        if word in low:
+            return True
+    return False
 
 SQL_CONCAT = [
     re.compile(r"""(?i)["'](SELECT|INSERT|UPDATE|DELETE|MERGE)\b[^"']*["']\s*\+"""),
@@ -112,13 +127,14 @@ def rel(root, path):
 
 # Where each phase sits on the progress line, in percent of the whole scan.
 PHASE_WALK = (0.0, 5.0)
-PHASE_SOURCE = (5.0, 20.0)
-PHASE_CHECKS = (20.0, 86.0)
-PHASE_NOTES = (86.0, 88.0)
-PHASE_DIFF = (88.0, 90.0)
-PHASE_BUILD = (90.0, 92.0)
-PHASE_TESTS = (92.0, 94.0)
-PHASE_REPORTS = (94.0, 100.0)
+PHASE_SOURCE = (5.0, 15.0)
+PHASE_CHECKS = (15.0, 88.0)
+PHASE_NOTES = (88.0, 91.0)
+PHASE_DIFF = (91.0, 92.0)
+PHASE_BUILD = (92.0, 93.0)
+PHASE_TESTS = (93.0, 95.0)
+PHASE_HISTORY = (95.0, 99.0)
+PHASE_REPORTS = (99.0, 100.0)
 
 
 class Progress:
@@ -187,7 +203,7 @@ class Progress:
             # A console gets at least ten frames per pass, so the count visibly moves
             # even when the pass is quick. A log keeps to the 5% rule.
             stride = max(1, total // 10)
-            self._render(self.live and done % stride == 0)
+            self._render((self.live or self._to == self._from) and done % stride == 0)
         else:
             # No total yet (the tree walk), so only a console gets the running count.
             self._files = "%s %s" % (format(done, ","), unit)
@@ -423,6 +439,17 @@ def finding(check, item, severity, title, path, line, detail, fix):
             "file": path, "line": line, "detail": detail, "fix": fix}
 
 
+class CheckResult(list):
+    """Findings from a check, plus an optional note for the report.
+
+    A note means the check could not finish its work (for example the git history
+    scan hit its time limit), so the report can say so instead of passing it.
+    """
+
+    note = None
+    summary = None
+
+
 def check_secrets_files(root, files):
     out = []
     for path in counting(files):
@@ -432,7 +459,7 @@ def check_secrets_files(root, files):
         if not text:
             continue
         for lineno, line in enumerate(text.splitlines(), 1):
-            if PLACEHOLDER.search(line):
+            if PLACEHOLDER.search(line) or not could_hold_secret(line):
                 continue
             for label, pattern in SECRET_PATTERNS:
                 if pattern.search(line):
@@ -455,31 +482,203 @@ def git_root(path):
     return proc.stdout.strip() or None
 
 
-def check_secrets_history(root):
-    repo = git_root(root)
-    if not repo:
-        return None
-    try:
-        proc = subprocess.run(["git", "-C", repo, "log", "-p", "--all", "--unified=0"],
-                              capture_output=True, text=True, errors="ignore", timeout=120)
-    except (OSError, subprocess.SubprocessError):
-        return None
+HISTORY_SECONDS = 120
+HISTORY_MAX_BLOB = 1024 * 1024
+HISTORY_MAX_FINDINGS = 20
+
+
+def history_objects(repo, deadline):
+    """Every object reachable from every ref, as (sha, path)."""
+    proc = subprocess.run(["git", "-C", repo, "rev-list", "--objects", "--all"],
+                          capture_output=True, text=True, errors="ignore",
+                          timeout=max(1.0, deadline - time.monotonic()))
     if proc.returncode != 0:
         return None
     out = []
     for line in proc.stdout.splitlines():
-        if not line.startswith("+") or line.startswith("+++"):
-            continue
-        if PLACEHOLDER.search(line):
-            continue
-        for label, pattern in SECRET_PATTERNS:
-            if pattern.search(line):
-                out.append(finding("secrets_history", 9, "critical", "Secret in the git history: " + label,
-                                   "(git history)", 0, "A committed secret is leaked from the moment it was pushed.",
-                                   "Rotate it. Deleting the line does not un-leak it."))
+        parts = line.split(" ", 1)
+        out.append((parts[0], parts[1] if len(parts) > 1 else ""))
+    return out
+
+
+def history_blob_sizes(repo, shas, deadline):
+    """{sha: size} for the blobs among these objects, without reading their content."""
+    if not shas:
+        return {}
+    proc = subprocess.run(["git", "-C", repo, "cat-file", "--batch-check=%(objecttype) %(objectname) %(objectsize)"],
+                          input="\n".join(shas) + "\n", capture_output=True, text=True, errors="ignore",
+                          timeout=max(1.0, deadline - time.monotonic()))
+    sizes = {}
+    if proc.returncode != 0:
+        return sizes
+    for line in proc.stdout.splitlines():
+        parts = line.split(" ")
+        if len(parts) == 3 and parts[0] == "blob":
+            sizes[parts[1]] = int(parts[2])
+    return sizes
+
+
+def stream_blobs(repo, shas, deadline):
+    """Yield (sha, bytes) for each blob, from one git cat-file --batch process.
+
+    The sha list goes in as a file, so the child never blocks on a pipe we are
+    not reading, and each blob is handed over as soon as git has produced it.
+    """
+    handle = tempfile.NamedTemporaryFile("wb", delete=False)
+    try:
+        handle.write(("\n".join(shas) + "\n").encode("ascii"))
+        handle.close()
+        stdin = open(handle.name, "rb")
+        try:
+            proc = subprocess.Popen(["git", "-C", repo, "cat-file", "--batch"],
+                                    stdin=stdin, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL)
+        except OSError:
+            stdin.close()
+            return
+        try:
+            while True:
+                header = proc.stdout.readline()
+                if not header:
+                    break
+                parts = header.decode("utf-8", "replace").split()
+                if len(parts) < 3:
+                    continue
+                data = proc.stdout.read(int(parts[2]))
+                proc.stdout.read(1)
+                yield parts[0], data
+                if time.monotonic() > deadline:
+                    raise subprocess.TimeoutExpired("git cat-file", HISTORY_SECONDS)
+        finally:
+            proc.kill()
+            proc.wait()
+            proc.stdout.close()
+            stdin.close()
+    finally:
+        try:
+            os.unlink(handle.name)
+        except OSError:
+            pass
+
+
+def load_history_cache(path):
+    """{sha: [labels]} from an earlier run, so a blob is never scanned twice."""
+    if not path:
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if data.get("version") == 1 and isinstance(data.get("scanned"), dict):
+            return dict((sha, list(labels)) for sha, labels in data["scanned"].items())
+    except (OSError, ValueError, AttributeError):
+        pass
+    return {}
+
+
+def save_history_cache(path, scanned):
+    if not path:
+        return
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "scanned": scanned}, fh)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def check_secrets_history(root, deadline=None, cache_path=None):
+    """Scan every version of every file in the history, once each.
+
+    Reading the patches commit by commit reads the same line again for every
+    commit it survives in, and on a long history that is the whole cost of the
+    check. This walks the objects instead: every distinct blob is read exactly
+    once, through one git cat-file stream, and the patterns are the ones the
+    working tree is scanned with. Blobs over HISTORY_MAX_BLOB and binary files
+    are skipped, and the report says how many.
+    """
+    repo = git_root(root)
+    if not repo:
+        return None
+    if deadline is None:
+        deadline = time.monotonic() + HISTORY_SECONDS
+    out = CheckResult()
+    try:
+        objects = history_objects(repo, deadline)
+        if objects is None:
+            return None
+        sizes = history_blob_sizes(repo, [sha for sha, _ in objects], deadline)
+        paths = {}
+        for sha, path in objects:
+            if path and sha not in paths:
+                paths[sha] = path
+        wanted, skipped_big, skipped_binary = [], 0, 0
+        for sha, size in sizes.items():
+            if size > HISTORY_MAX_BLOB:
+                skipped_big += 1
+                continue
+            if os.path.splitext(paths.get(sha, ""))[1].lower() in BINARY_EXT:
+                skipped_binary += 1
+                continue
+            wanted.append(sha)
+        wanted.sort()
+        cache = load_history_cache(cache_path)
+        known = [sha for sha in wanted if sha in cache]
+        todo = [sha for sha in wanted if sha not in cache]
+        for sha in known:
+            if len(out) >= HISTORY_MAX_FINDINGS:
                 break
-        if len(out) >= 20:
-            break
+            for label in cache[sha]:
+                out.append(finding("secrets_history", 9, "critical",
+                                   "Secret in the git history: " + label,
+                                   "(git history)", 0,
+                                   "A committed secret is leaked from the moment it was pushed.",
+                                   "Rotate it. Deleting the line does not un-leak it."))
+        scanned = {}
+        total = len(todo)
+        done = 0
+        if total and len(out) < HISTORY_MAX_FINDINGS:
+            for sha, data in stream_blobs(repo, todo, deadline):
+                if len(out) >= HISTORY_MAX_FINDINGS:
+                    break
+                done += 1
+                PROGRESS.step(done, total, "file versions")
+                labels = []
+                if b"\0" not in data[:8192]:
+                    # Only a line holding one of the keywords can match, so the scan
+                    # jumps between those lines instead of walking every line.
+                    lines_done = set()
+                    for match in SECRET_WORDS_BYTES.finditer(data):
+                        start = data.rfind(b"\n", 0, match.start()) + 1
+                        if start in lines_done:
+                            continue
+                        lines_done.add(start)
+                        end = data.find(b"\n", match.end())
+                        line = data[start:end if end >= 0 else len(data)].decode("utf-8", "ignore")
+                        if PLACEHOLDER.search(line) or not could_hold_secret(line):
+                            continue
+                        for label, pattern in SECRET_PATTERNS:
+                            if pattern.search(line):
+                                labels.append(label)
+                                out.append(finding("secrets_history", 9, "critical",
+                                                   "Secret in the git history: " + label,
+                                                   "(git history)", 0,
+                                                   "A committed secret is leaked from the moment it was pushed.",
+                                                   "Rotate it. Deleting the line does not un-leak it."))
+                                break
+                        if len(out) >= HISTORY_MAX_FINDINGS:
+                            break
+                scanned[sha] = labels
+        # Keep the cache to what this history still holds, and to what was scanned.
+        merged = dict((sha, cache[sha]) for sha in known)
+        merged.update(scanned)
+        save_history_cache(cache_path, merged)
+        out.summary = ("%s file version(s) in the history: %s read this run, %s already known, "
+                       "%s over the 1 MB limit skipped, %s binary skipped"
+                       % (format(len(wanted), ","), format(len(scanned), ","), format(len(known), ","),
+                          format(skipped_big, ","), format(skipped_binary, ",")))
+    except (OSError, subprocess.SubprocessError):
+        out.note = "the git history scan hit its %d second limit, so part of the history was not read" % HISTORY_SECONDS
     return out
 
 
@@ -732,6 +931,12 @@ ENTRY_NAMES = {"__init__", "main", "program", "startup", "index", "app", "manage
 def check_unused_files(root, files):
     out = []
     texts = {p: read_text(p) for p in files}
+    # One pass counts the files that contain each word, so the loop below does a
+    # dictionary lookup instead of a regex over every other file.
+    word_files = {}
+    for text in texts.values():
+        for word in set(re.findall(r"\w+", text)):
+            word_files[word] = word_files.get(word, 0) + 1
     for path, text in texts.items():
         stem = os.path.splitext(os.path.basename(path))[0]
         if stem.lower() in ENTRY_NAMES or stem.startswith("test_") or stem.endswith("Test"):
@@ -741,12 +946,17 @@ def check_unused_files(root, files):
         has_code = bool(re.search(r"(?m)^\s*(def |class |function |func |public |private |internal |sub |module |type )", text))
         if not has_code:
             continue
-        hits = 0
-        for other, other_text in texts.items():
-            if other == path:
-                continue
-            if re.search(r"\b" + re.escape(stem) + r"\b", other_text):
-                hits += 1
+        if re.match(r"^\w+$", stem):
+            hits = word_files.get(stem, 0)
+            if hits and re.search(r"\b" + re.escape(stem) + r"\b", text):
+                hits -= 1
+        else:
+            hits = 0
+            for other, other_text in texts.items():
+                if other == path:
+                    continue
+                if re.search(r"\b" + re.escape(stem) + r"\b", other_text):
+                    hits += 1
         if hits == 0:
             out.append(finding("unused_file", 40, "low", "File nothing references: " + rel(root, path),
                                rel(root, path), 0,
@@ -861,7 +1071,7 @@ def run_command(cmd, cwd, timeout=600):
         return None, str(exc)
 
 
-def run_scan(root, diff_ref=None, do_build=False, do_tests=False, skip_history=False):
+def run_scan(root, diff_ref=None, do_build=False, do_tests=False, do_history=True, history_cache=None):
     PROGRESS.phase("walking files", *PHASE_WALK, files="counting files")
     project, evidence = detect_project(root)
     all_files = list(walk(root))
@@ -874,7 +1084,6 @@ def run_scan(root, diff_ref=None, do_build=False, do_tests=False, skip_history=F
     full = project in ("python", "dotnet", "node")
     checks = [
         ("secrets", lambda: check_secrets_files(root, all_files)),
-        ("secrets_history", lambda: check_secrets_history(root)),
         ("near_duplicate", lambda: check_duplication(root, files)),
         ("complexity", lambda: check_complexity(root, files)),
         ("sql_concat", lambda: check_sql(root, files)),
@@ -892,12 +1101,10 @@ def run_scan(root, diff_ref=None, do_build=False, do_tests=False, skip_history=F
         skipped.append({"check": "async_block",
                         "reason": "blocking-call patterns are written for C# and Python only"})
     ran = []
+    history_summary = None
     checks_from, checks_to = PHASE_CHECKS
     span = checks_to - checks_from
     for index, (name, fn) in enumerate(checks, 1):
-        if name == "secrets_history" and skip_history:
-            skipped.append({"check": name, "reason": "skipped with --no-history"})
-            continue
         PROGRESS.slice("checks %d/%d: %s" % (index, len(checks), name),
                        checks_from + span * (index - 1) / float(len(checks)),
                        checks_from + span * index / float(len(checks)))
@@ -907,10 +1114,12 @@ def run_scan(root, diff_ref=None, do_build=False, do_tests=False, skip_history=F
             skipped.append({"check": name, "reason": "check failed: %s" % exc})
             continue
         if result is None:
-            skipped.append({"check": name, "reason": "not a git repository" if name == "secrets_history" else "not available"})
+            skipped.append({"check": name, "reason": "not available"})
             continue
         findings.extend(result)
         ran.append(name)
+        if getattr(result, "note", None):
+            skipped.append({"check": name, "reason": result.note})
 
     PROGRESS.phase("todos", *PHASE_NOTES)
     notes = check_todos(root, all_files)
@@ -956,6 +1165,26 @@ def run_scan(root, diff_ref=None, do_build=False, do_tests=False, skip_history=F
         else:
             skipped.append({"check": "tests", "reason": "no test command available"})
 
+    # The history scan is the slow one, so it runs last: everything else is
+    # already done and the line sits at 99% until it finishes.
+    if do_history:
+        PROGRESS.phase("git history (last step)", *PHASE_HISTORY)
+        try:
+            result = check_secrets_history(root, cache_path=history_cache)
+        except Exception as exc:  # a check must never take the scan down
+            result = None
+            skipped.append({"check": "secrets_history", "reason": "check failed: %s" % exc})
+        if result is None:
+            skipped.append({"check": "secrets_history", "reason": "not a git repository"})
+        else:
+            findings.extend(result)
+            ran.append("secrets_history")
+            if getattr(result, "note", None):
+                skipped.append({"check": "secrets_history", "reason": result.note})
+            history_summary = getattr(result, "summary", None)
+    else:
+        skipped.append({"check": "secrets_history", "reason": "skipped with --no-history"})
+
     sev_rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}
     findings.sort(key=lambda f: (sev_rank.get(f["severity"], 9), f["file"], f["line"] or 0))
     return {
@@ -970,6 +1199,7 @@ def run_scan(root, diff_ref=None, do_build=False, do_tests=False, skip_history=F
         "findings": findings,
         "skipped": skipped,
         "checks_run": ran,
+        "history_summary": history_summary,
         "diff": diff_ref,
         "diff_files": len(diff_files) if diff_files else None,
         "build": build_state,
@@ -1003,8 +1233,6 @@ def build_items(scan):
                 else:
                     status = STATUS_PASS
                     ev = "%d checks ran, %d skipped." % (len(scan["checks_run"]), len(scan["skipped"]))
-            elif n == 9 and "secrets_history" in skipped_checks:
-                status, ev = STATUS_NOTRUN, note
             elif n == 7 and scan["source_files"] == 0:
                 status, ev = STATUS_NOTRUN, "No source files to inspect."
             elif found:
@@ -1021,6 +1249,21 @@ def build_items(scan):
         elif mode == "diff":
             if scan["diff"] and scan["diff_files"] is not None:
                 status, ev = STATUS_PASS, "Scoped to %d changed file(s) against %s." % (scan["diff_files"], scan["diff"])
+            else:
+                status, ev = STATUS_NOTRUN, note
+        elif mode == "git":
+            reason = ""
+            for entry in scan["skipped"]:
+                if entry["check"] == "secrets_history":
+                    reason = entry["reason"]
+            summary = scan.get("history_summary") or ""
+            if found:
+                status = STATUS_FAIL
+                ev = "%d finding(s): %s" % (len(found), found[0]["title"])
+            elif reason and reason != "not a git repository":
+                status, ev = STATUS_NOTRUN, reason
+            elif summary:
+                status, ev = STATUS_PASS, "0 findings. " + summary
             else:
                 status, ev = STATUS_NOTRUN, note
         elif mode == "build":
@@ -1630,7 +1873,8 @@ def main(argv=None):
     scan.add_argument("--fail-under", type=int, metavar="N", help="exit with code 1 if the score is below N")
     scan.add_argument("--build", action="store_true", help="also run the build command when one is available")
     scan.add_argument("--test", action="store_true", help="also run the test command when one is available")
-    scan.add_argument("--no-history", action="store_true", help="skip the git history scan")
+    scan.add_argument("--no-history", action="store_true",
+                      help="skip the git history scan")
     scan.add_argument("--pdf", action="store_true", help="write report.pdf (on by default)")
     scan.add_argument("--no-pdf", action="store_true", help="skip report.pdf")
     scan.add_argument("--no-progress", action="store_true", help="do not print the progress line on stderr")
@@ -1648,9 +1892,12 @@ def main(argv=None):
     if not args.no_progress:
         PROGRESS.begin()
 
+    out_dir = os.path.abspath(args.out)
+    os.makedirs(out_dir, exist_ok=True)
     command = " ".join(["delivery-gate", "scan", args.path] + (["--diff", args.diff] if args.diff else []))
     scan_result = run_scan(root, diff_ref=args.diff, do_build=args.build, do_tests=args.test,
-                           skip_history=args.no_history)
+                           do_history=not args.no_history,
+                           history_cache=os.path.join(out_dir, ".history-cache.json"))
     if scan_result.get("empty_diff"):
         PROGRESS.done()
         print("delivery-gate %s" % VERSION)
@@ -1664,7 +1911,6 @@ def main(argv=None):
     report["source_files"] = scan_result["source_files"]
     report["diff_files"] = scan_result["diff_files"]
 
-    out_dir = os.path.abspath(args.out)
     dirs = run_dirs(out_dir, args.no_date)
     scanned = scan_result["files"]
     PROGRESS.phase("writing reports", *PHASE_REPORTS,

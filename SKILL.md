@@ -67,7 +67,7 @@ Evidence has a floor. Accepted: command output, a test name and its result, a me
 python3 cli/delivery_gate.py scan . --diff main --fail-under 80 --pdf
 ```
 
-It writes `report.html` (the interactive report), `report.json` and, where a local browser allows it, `report.pdf`, into one folder per format under the scan date (`scan/HTML/2026-12-12/report.html`, and the same for JSON and PDF), so one scan never overwrites another (`--no-date` for the flat layout). While it runs it keeps one progress line on stderr, with the percent and the files done; the summary stays on stdout. Items it cannot decide are `NOT RUN` with the reason. Use it when you are the one writing the code, and use this skill when an agent is.
+It writes `report.html` (the interactive report), `report.json` and, where a local browser allows it, `report.pdf`, into one folder per format under the scan date (`scan/HTML/2026-12-12/report.html`, and the same for JSON and PDF), so one scan never overwrites another (`--no-date` for the flat layout). While it runs it keeps one progress line on stderr, with the percent and the files done; the summary stays on stdout. It scans the working tree and, by default, every version of every file in the git history, once each (`--no-history` skips it, and item 9 then stays `NOT RUN` with that reason). Items it cannot decide are `NOT RUN` with the reason. Use it when you are the one writing the code, and use this skill when an agent is.
 
 ## Local by default
 

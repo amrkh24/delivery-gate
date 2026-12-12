@@ -150,10 +150,12 @@ Options:
 | `--no-date` | Write the three files straight into `--out`, with no format or date folders. The layout from before this option existed. |
 | `--fail-under N` | Exit with code 1 when the score is below N, for a CI gate. |
 | `--build` / `--test` | Also run the project's build or test command when one is available. |
-| `--no-history` | Skip the git history scan. |
+| `--no-history` | Skip the git history scan. Item 9 in the report then says `NOT RUN`, never a pass. |
 | `--pdf` | Write `report.pdf`. On by default. |
 | `--no-pdf` | Skip `report.pdf`. |
 | `--no-progress` | Do not print the progress line on stderr. |
+
+The git history is read once per distinct file version, not once per commit. `git rev-list --objects --all` lists every object reachable from every ref, and one `git cat-file --batch` stream hands each version over to be scanned with the same patterns as the working tree: a line that survives a hundred commits is read once, not a hundred times. Binary files and versions over 1 MB are skipped, and the report says how many of each it skipped. Scanned versions are remembered by object id in `scan/.history-cache.json`, so a second run on the same history only reads what is new. The history is the last step of the scan, in the last 5% of the progress line, with a two minute limit: if the limit is reached the report says the history was only partly read, instead of calling it clean.
 
 While it runs it keeps one status line on stderr, so a long scan is not a silent window:
 
@@ -167,7 +169,8 @@ What it checks, by project type:
 
 | Check | dotnet | node | python | generic |
 | --- | :--: | :--: | :--: | :--: |
-| Secrets in files, and in the git history | yes | yes | yes | yes |
+| Secrets in files | yes | yes | yes | yes |
+| Secrets in the git history | yes | yes | yes | yes |
 | Near-duplicate functions | yes | yes | yes | yes |
 | Complexity (length, nesting) | yes | yes | yes | yes |
 | String-built SQL | yes | yes | yes | yes |
