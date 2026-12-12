@@ -124,7 +124,16 @@ If you write the code yourself and just want to see where the project stands, ru
 python3 cli/delivery_gate.py scan .
 ```
 
-It writes three files into a folder for that run, dated and timed: `delivery-gate-report/2026-12-12_11-12-33/`. A new folder for every scan, so today's scan never overwrites tomorrow's, and two scans on the same day do not overwrite each other either:
+It writes three files, one folder per format, each under the date of the scan:
+
+```
+scan/
+  JSON/2026-12-12/report.json
+  HTML/2026-12-12/report.html
+  PDF/2026-12-12/report.pdf
+```
+
+A second scan on the same day takes the next free key, `2026-12-12_2`, in all three format folders at once, so one scan never overwrites another.
 
 | File | What it is |
 | --- | --- |
@@ -137,8 +146,8 @@ Options:
 | Flag | What it does |
 | --- | --- |
 | `--diff REF` | Review only the lines changed against a git ref, e.g. `--diff main`. |
-| `--out DIR` | Where to write the reports. Default `delivery-gate-report`, with a dated run folder inside it. |
-| `--no-date` | Write straight into `--out`, with no dated run folder. The layout from before this option existed. |
+| `--out DIR` | Base folder for the reports. Default `scan`, with `JSON/`, `HTML/` and `PDF/` folders and a dated run folder inside each. |
+| `--no-date` | Write the three files straight into `--out`, with no format or date folders. The layout from before this option existed. |
 | `--fail-under N` | Exit with code 1 when the score is below N, for a CI gate. |
 | `--build` / `--test` | Also run the project's build or test command when one is available. |
 | `--no-history` | Skip the git history scan. |

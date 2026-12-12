@@ -1590,22 +1590,29 @@ def print_summary(report, paths, pdf_note):
         print("pdf: %s" % pdf_note)
 
 
-def run_dir(base, flat=False):
-    """A folder for this run, so one scan never overwrites another.
+FORMATS = ("JSON", "HTML", "PDF")
 
-    delivery-gate-report/2026-12-12_11-12-33/report.html by default, and
-    delivery-gate-report/report.html with --no-date. An existing folder is never
-    reused: a second run in the same second gets a _2 suffix.
+
+def run_dirs(base, flat=False):
+    """Where this run writes its reports, one folder per format.
+
+    scan/JSON/2026-12-12/report.json, scan/HTML/2026-12-12/report.html and
+    scan/PDF/2026-12-12/report.pdf by default. The date folder is the run key: a
+    second scan on the same day takes the next free key, 2026-12-12_2, in all
+    three format folders at once, so one scan never overwrites another.
+
+    With flat=True the three files go straight into base, as before.
     """
     if flat:
-        return base
-    stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
-    candidate = os.path.join(base, stamp)
+        return dict((fmt, base) for fmt in FORMATS)
+    day = time.strftime("%Y-%m-%d")
     suffix = 1
-    while os.path.exists(candidate):
+    while True:
+        key = day if suffix == 1 else "%s_%d" % (day, suffix)
+        dirs = dict((fmt, os.path.join(base, fmt, key)) for fmt in FORMATS)
+        if not any(os.path.exists(path) for path in dirs.values()):
+            return dirs
         suffix += 1
-        candidate = os.path.join(base, "%s_%d" % (stamp, suffix))
-    return candidate
 
 
 def main(argv=None):
@@ -1616,9 +1623,10 @@ def main(argv=None):
     scan = sub.add_parser("scan", help="scan a project and write report.json and report.html")
     scan.add_argument("path", nargs="?", default=".", help="project root (default: current directory)")
     scan.add_argument("--diff", metavar="REF", help="only review lines changed against this git ref, e.g. main")
-    scan.add_argument("--out", metavar="DIR", default="delivery-gate-report", help="output directory")
+    scan.add_argument("--out", metavar="DIR", default="scan",
+                      help="base output directory, with a folder per format and a dated run folder inside it")
     scan.add_argument("--no-date", action="store_true",
-                      help="write straight into the output directory, without a dated run folder")
+                      help="write the three files straight into the output directory, without format or date folders")
     scan.add_argument("--fail-under", type=int, metavar="N", help="exit with code 1 if the score is below N")
     scan.add_argument("--build", action="store_true", help="also run the build command when one is available")
     scan.add_argument("--test", action="store_true", help="also run the test command when one is available")
@@ -1656,13 +1664,16 @@ def main(argv=None):
     report["source_files"] = scan_result["source_files"]
     report["diff_files"] = scan_result["diff_files"]
 
-    out_dir = run_dir(os.path.abspath(args.out), args.no_date)
+    out_dir = os.path.abspath(args.out)
+    dirs = run_dirs(out_dir, args.no_date)
     scanned = scan_result["files"]
     PROGRESS.phase("writing reports", *PHASE_REPORTS,
                    files="%s/%s files" % (format(scanned, ","), format(scanned, ",")))
-    os.makedirs(out_dir, exist_ok=True)
-    json_path = os.path.join(out_dir, "report.json")
-    html_path = os.path.join(out_dir, "report.html")
+    json_path = os.path.join(dirs["JSON"], "report.json")
+    html_path = os.path.join(dirs["HTML"], "report.html")
+    pdf_path = os.path.join(dirs["PDF"], "report.pdf")
+    for path in (json_path, html_path) + (() if args.no_pdf else (pdf_path,)):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(json_path, "w", encoding="utf-8") as fh:
         json.dump(report, fh, indent=2, ensure_ascii=False)
     with open(html_path, "w", encoding="utf-8") as fh:
@@ -1671,7 +1682,6 @@ def main(argv=None):
     paths = [("report.json", json_path), ("report.html", html_path)]
     pdf_note = None
     if not args.no_pdf:
-        pdf_path = os.path.join(out_dir, "report.pdf")
         try:
             with open(pdf_path, "wb") as fh:
                 fh.write(build_pdf(report))
