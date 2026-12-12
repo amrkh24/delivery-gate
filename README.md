@@ -124,7 +124,7 @@ If you write the code yourself and just want to see where the project stands, ru
 python3 cli/delivery_gate.py scan .
 ```
 
-It writes three files into `delivery-gate-report/`:
+It writes three files into a folder for that run, dated and timed: `delivery-gate-report/2026-12-12_11-12-33/`. A new folder for every scan, so today's scan never overwrites tomorrow's, and two scans on the same day do not overwrite each other either:
 
 | File | What it is |
 | --- | --- |
@@ -137,12 +137,22 @@ Options:
 | Flag | What it does |
 | --- | --- |
 | `--diff REF` | Review only the lines changed against a git ref, e.g. `--diff main`. |
-| `--out DIR` | Where to write the reports. Default `delivery-gate-report`. |
+| `--out DIR` | Where to write the reports. Default `delivery-gate-report`, with a dated run folder inside it. |
+| `--no-date` | Write straight into `--out`, with no dated run folder. The layout from before this option existed. |
 | `--fail-under N` | Exit with code 1 when the score is below N, for a CI gate. |
 | `--build` / `--test` | Also run the project's build or test command when one is available. |
 | `--no-history` | Skip the git history scan. |
 | `--pdf` | Write `report.pdf`. On by default. |
 | `--no-pdf` | Skip `report.pdf`. |
+| `--no-progress` | Do not print the progress line on stderr. |
+
+While it runs it keeps one status line on stderr, so a long scan is not a silent window:
+
+```
+scanning...  37%  (412/1,103 files)  checks 4/11: near_duplicate
+```
+
+In a console the line updates in place. When stderr goes to a file or a pipe it prints a new line every 5% instead, so a log still shows movement. The percent covers the whole scan, the count covers the pass running now, and the label is the phase: `walking files`, `source scan`, `checks n/m: <check>`, `todos`, `writing reports`. stdout is untouched: the summary is exactly what it was, so a script that reads it keeps working.
 
 What it checks, by project type:
 

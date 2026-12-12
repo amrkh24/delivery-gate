@@ -16,6 +16,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 VERSION = "1.0.0"
 
@@ -109,7 +110,161 @@ def rel(root, path):
     return os.path.relpath(path, root).replace(os.sep, "/")
 
 
+# Where each phase sits on the progress line, in percent of the whole scan.
+PHASE_WALK = (0.0, 5.0)
+PHASE_SOURCE = (5.0, 20.0)
+PHASE_CHECKS = (20.0, 86.0)
+PHASE_NOTES = (86.0, 88.0)
+PHASE_DIFF = (88.0, 90.0)
+PHASE_BUILD = (90.0, 92.0)
+PHASE_TESTS = (92.0, 94.0)
+PHASE_REPORTS = (94.0, 100.0)
+
+
+class Progress:
+    """One status line on stderr: overall percent, files done, current phase.
+
+    In a console the line updates in place. When stderr is redirected (a log file
+    or a pipe) it prints a new line every 5% instead, so a log still shows
+    movement without thousands of carriage returns. stdout is never touched, so
+    the summary and the report paths stay exactly as they were. Plain ASCII, no
+    colour, standard library only.
+    """
+
+    def __init__(self, stream=None):
+        self.stream = stream if stream is not None else sys.stderr
+        self.enabled = False
+        self.live = False
+        self.started = 0.0
+        self._from = 0.0
+        self._to = 0.0
+        self._pct = 0.0
+        self._label = "starting"
+        self._files = "counting files"
+        self._shown = ""
+        self._shown_pct = -1
+        self._width = 0
+        self._last = 0.0
+        self._open = False
+
+    def begin(self):
+        self.enabled = True
+        try:
+            self.live = bool(self.stream.isatty())
+        except (AttributeError, OSError, ValueError):
+            self.live = False
+        self.started = self._last = time.monotonic()
+        self._from, self._to = PHASE_WALK
+        self._pct = self._from
+        self._label = "walking files"
+        self._files = "counting files"
+        self._render(True)
+
+    def phase(self, label, start, end, files=""):
+        self._from, self._to = float(start), float(end)
+        self._pct = self._from
+        self._label = label
+        self._files = files
+        self._render(True)
+
+    def slice(self, label, start, end):
+        """A part of the current phase, such as one check of the checks phase.
+
+        The count appears on the first step of the part, once its size is known.
+        """
+        self._from, self._to = float(start), float(end)
+        self._pct = self._from
+        self._label = label
+        self._files = ""
+        self._render(True)
+
+    def step(self, done, total, unit="files"):
+        if not self.enabled:
+            return
+        if total:
+            self._pct = self._from + (self._to - self._from) * (float(done) / total)
+            self._files = "%s/%s %s" % (format(done, ","), format(total, ","), unit)
+            # A console gets at least ten frames per pass, so the count visibly moves
+            # even when the pass is quick. A log keeps to the 5% rule.
+            stride = max(1, total // 10)
+            self._render(self.live and done % stride == 0)
+        else:
+            # No total yet (the tree walk), so only a console gets the running count.
+            self._files = "%s %s" % (format(done, ","), unit)
+            if self.live:
+                self._render(False)
+
+    def done(self):
+        if not self.enabled:
+            return
+        self._pct = 100.0
+        self._label = "done"
+        self._render(True)
+        self.close()
+
+    def close(self):
+        """End the in-place line, so the summary does not land on top of it."""
+        if self._open:
+            self._write("\n")
+            self._open = False
+
+    def elapsed(self):
+        return time.monotonic() - self.started
+
+    def _text(self):
+        pct = int(max(0.0, min(100.0, self._pct)))
+        if not self._files:
+            return "scanning... %3d%%  %s" % (pct, self._label)
+        return "scanning... %3d%%  (%s)  %s" % (pct, self._files, self._label)
+
+    def _render(self, force):
+        if not self.enabled:
+            return
+        text = self._text()
+        if text == self._shown:
+            return
+        now = time.monotonic()
+        if self.live:
+            if not force and now - self._last < 0.1:
+                return
+            self._last = now
+            self._shown = text
+            self._write("\r" + text + " " * max(0, self._width - len(text)))
+            self._width = len(text)
+            self._open = True
+            return
+        pct = int(max(0.0, min(100.0, self._pct)))
+        if not force and pct // 5 == self._shown_pct // 5:
+            return
+        self._last = now
+        self._shown_pct = pct
+        self._shown = text
+        self._write(text + "\n")
+
+    def _write(self, text):
+        if not self.enabled:
+            return
+        try:
+            self.stream.write(text)
+            self.stream.flush()
+        except (OSError, ValueError):
+            # A closed or broken console must never take the scan down.
+            self.enabled = False
+
+
+PROGRESS = Progress()
+
+
+def counting(files, unit="files"):
+    """Iterate a file list, ticking the progress line once per file."""
+    total = len(files)
+    for index, path in enumerate(files, 1):
+        PROGRESS.step(index, total, unit)
+        yield path
+
+
 def walk(root):
+    found = 0
     for base, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
         for name in files:
@@ -122,6 +277,9 @@ def walk(root):
                     continue
             except OSError:
                 continue
+            found += 1
+            if found % 100 == 0:
+                PROGRESS.step(found, 0, "files found")
             yield path
 
 
@@ -267,7 +425,7 @@ def finding(check, item, severity, title, path, line, detail, fix):
 
 def check_secrets_files(root, files):
     out = []
-    for path in files:
+    for path in counting(files):
         if os.path.splitext(path)[1].lower() in BINARY_EXT:
             continue
         text = read_text(path)
@@ -338,7 +496,7 @@ def looks_private(name, prev, lang):
 def check_dead_code(root, files, lang="python"):
     out = []
     corpus = {}
-    for path in files:
+    for path in counting(files, "source files"):
         corpus[path] = read_text(path)
     all_text = "\n".join(corpus.values())
     for path, text in corpus.items():
@@ -378,7 +536,7 @@ def check_dead_code(root, files, lang="python"):
 def check_duplication(root, files):
     out = []
     funcs = []
-    for path in files:
+    for path in counting(files, "source files"):
         text = read_text(path)
         for fn in find_functions(path, text):
             toks = tokens(fn["body"])
@@ -412,7 +570,7 @@ def check_duplication(root, files):
 
 def check_complexity(root, files):
     out = []
-    for path in files:
+    for path in counting(files, "source files"):
         text = read_text(path)
         lines = text.splitlines()
         for fn in find_functions(path, text):
@@ -439,7 +597,7 @@ def check_complexity(root, files):
 
 def check_sql(root, files):
     out = []
-    for path in files:
+    for path in counting(files, "source files"):
         text = read_text(path)
         for lineno, line in enumerate(text.splitlines(), 1):
             if line.strip().startswith(("//", "#")):
@@ -456,7 +614,7 @@ def check_sql(root, files):
 
 def check_exceptions(root, files):
     out = []
-    for path in files:
+    for path in counting(files, "source files"):
         text = read_text(path)
         for pattern in EMPTY_CATCH:
             for m in pattern.finditer(text):
@@ -470,7 +628,7 @@ def check_exceptions(root, files):
 
 def check_async(root, files):
     out = []
-    for path in files:
+    for path in counting(files, "source files"):
         if not path.endswith((".cs", ".py")):
             continue
         text = read_text(path)
@@ -500,7 +658,7 @@ def module_name(root, path, text):
 
 def check_import_cycles(root, files):
     mods, edges = {}, {}
-    for path in files:
+    for path in counting(files, "source files"):
         text = read_text(path)
         mods[path] = module_name(root, path, text)
         deps = set()
@@ -605,7 +763,7 @@ def check_clean_delivery(root, files):
         if temp.search(r):
             out.append(finding("temp_file", 40, "low", "Temporary file in the tree: " + r, r, 0,
                                "An editor or merge leftover is committed.", "Delete it."))
-    for path in files:
+    for path in counting(files):
         if os.path.splitext(path)[1].lower() not in SOURCE_EXT:
             continue
         text = read_text(path)
@@ -637,7 +795,7 @@ TODO_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b[: ]*(.{0,80})")
 
 def check_todos(root, files):
     notes = []
-    for path in files:
+    for path in counting(files):
         if os.path.splitext(path)[1].lower() not in SOURCE_EXT:
             continue
         for lineno, line in enumerate(read_text(path).splitlines(), 1):
@@ -682,7 +840,7 @@ def scan_conditions(root, files):
             arabic = True
             break
     money = notify = False
-    for path in files:
+    for path in counting(files, "source files"):
         if os.path.splitext(path)[1].lower() not in SOURCE_EXT:
             continue
         text = read_text(path)[:200000]
@@ -704,9 +862,12 @@ def run_command(cmd, cwd, timeout=600):
 
 
 def run_scan(root, diff_ref=None, do_build=False, do_tests=False, skip_history=False):
+    PROGRESS.phase("walking files", *PHASE_WALK, files="counting files")
     project, evidence = detect_project(root)
-    files = source_files(root)
     all_files = list(walk(root))
+    files = [p for p in all_files if os.path.splitext(p)[1].lower() in SOURCE_EXT]
+    PROGRESS.phase("source scan", *PHASE_SOURCE,
+                   files="%s source files" % format(len(files), ","))
     conditions = scan_conditions(root, files)
     findings, skipped = [], []
 
@@ -731,10 +892,15 @@ def run_scan(root, diff_ref=None, do_build=False, do_tests=False, skip_history=F
         skipped.append({"check": "async_block",
                         "reason": "blocking-call patterns are written for C# and Python only"})
     ran = []
-    for name, fn in checks:
+    checks_from, checks_to = PHASE_CHECKS
+    span = checks_to - checks_from
+    for index, (name, fn) in enumerate(checks, 1):
         if name == "secrets_history" and skip_history:
             skipped.append({"check": name, "reason": "skipped with --no-history"})
             continue
+        PROGRESS.slice("checks %d/%d: %s" % (index, len(checks), name),
+                       checks_from + span * (index - 1) / float(len(checks)),
+                       checks_from + span * index / float(len(checks)))
         try:
             result = fn()
         except Exception as exc:  # a check must never take the scan down
@@ -746,9 +912,13 @@ def run_scan(root, diff_ref=None, do_build=False, do_tests=False, skip_history=F
         findings.extend(result)
         ran.append(name)
 
+    PROGRESS.phase("todos", *PHASE_NOTES)
+    notes = check_todos(root, all_files)
+
     diff_files = None
     empty_diff = False
     if diff_ref:
+        PROGRESS.phase("diff against %s" % diff_ref, *PHASE_DIFF)
         changed = changed_lines(root, diff_ref)
         if changed == {}:
             empty_diff = True
@@ -761,6 +931,7 @@ def run_scan(root, diff_ref=None, do_build=False, do_tests=False, skip_history=F
 
     build_state = None
     if do_build:
+        PROGRESS.phase("build", *PHASE_BUILD)
         if project == "dotnet" and shutil_which("dotnet"):
             code, out = run_command(["dotnet", "build", "-c", "Release", "--nologo", "-v", "q"], root)
             build_state = (code, out)
@@ -775,6 +946,7 @@ def run_scan(root, diff_ref=None, do_build=False, do_tests=False, skip_history=F
 
     test_state = None
     if do_tests:
+        PROGRESS.phase("tests", *PHASE_TESTS)
         if project == "dotnet" and shutil_which("dotnet"):
             test_state = run_command(["dotnet", "test", "--nologo", "-v", "q"], root)
         elif project == "python" and shutil_which("pytest"):
@@ -786,7 +958,6 @@ def run_scan(root, diff_ref=None, do_build=False, do_tests=False, skip_history=F
 
     sev_rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}
     findings.sort(key=lambda f: (sev_rank.get(f["severity"], 9), f["file"], f["line"] or 0))
-    notes = check_todos(root, all_files)
     return {
         "notes": notes,
         "generic_only": not full,
@@ -1419,6 +1590,24 @@ def print_summary(report, paths, pdf_note):
         print("pdf: %s" % pdf_note)
 
 
+def run_dir(base, flat=False):
+    """A folder for this run, so one scan never overwrites another.
+
+    delivery-gate-report/2026-12-12_11-12-33/report.html by default, and
+    delivery-gate-report/report.html with --no-date. An existing folder is never
+    reused: a second run in the same second gets a _2 suffix.
+    """
+    if flat:
+        return base
+    stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+    candidate = os.path.join(base, stamp)
+    suffix = 1
+    while os.path.exists(candidate):
+        suffix += 1
+        candidate = os.path.join(base, "%s_%d" % (stamp, suffix))
+    return candidate
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="delivery_gate.py",
                                      description="Local delivery gate. Standard library only, no network.")
@@ -1428,12 +1617,15 @@ def main(argv=None):
     scan.add_argument("path", nargs="?", default=".", help="project root (default: current directory)")
     scan.add_argument("--diff", metavar="REF", help="only review lines changed against this git ref, e.g. main")
     scan.add_argument("--out", metavar="DIR", default="delivery-gate-report", help="output directory")
+    scan.add_argument("--no-date", action="store_true",
+                      help="write straight into the output directory, without a dated run folder")
     scan.add_argument("--fail-under", type=int, metavar="N", help="exit with code 1 if the score is below N")
     scan.add_argument("--build", action="store_true", help="also run the build command when one is available")
     scan.add_argument("--test", action="store_true", help="also run the test command when one is available")
     scan.add_argument("--no-history", action="store_true", help="skip the git history scan")
     scan.add_argument("--pdf", action="store_true", help="write report.pdf (on by default)")
     scan.add_argument("--no-pdf", action="store_true", help="skip report.pdf")
+    scan.add_argument("--no-progress", action="store_true", help="do not print the progress line on stderr")
     args = parser.parse_args(argv)
 
     if args.command != "scan":
@@ -1445,10 +1637,14 @@ def main(argv=None):
         print("error: not a directory: %s" % root, file=sys.stderr)
         return 2
 
+    if not args.no_progress:
+        PROGRESS.begin()
+
     command = " ".join(["delivery-gate", "scan", args.path] + (["--diff", args.diff] if args.diff else []))
     scan_result = run_scan(root, diff_ref=args.diff, do_build=args.build, do_tests=args.test,
                            skip_history=args.no_history)
     if scan_result.get("empty_diff"):
+        PROGRESS.done()
         print("delivery-gate %s" % VERSION)
         print("no changed files against %s, so there is nothing to review." % args.diff)
         print("run without --diff to scan the whole tree.")
@@ -1460,7 +1656,10 @@ def main(argv=None):
     report["source_files"] = scan_result["source_files"]
     report["diff_files"] = scan_result["diff_files"]
 
-    out_dir = os.path.abspath(args.out)
+    out_dir = run_dir(os.path.abspath(args.out), args.no_date)
+    scanned = scan_result["files"]
+    PROGRESS.phase("writing reports", *PHASE_REPORTS,
+                   files="%s/%s files" % (format(scanned, ","), format(scanned, ",")))
     os.makedirs(out_dir, exist_ok=True)
     json_path = os.path.join(out_dir, "report.json")
     html_path = os.path.join(out_dir, "report.html")
@@ -1480,6 +1679,7 @@ def main(argv=None):
         except Exception as exc:
             pdf_note = "not written (%s); report.html can still be printed from a browser" % exc
 
+    PROGRESS.done()
     print_summary(report, paths, pdf_note)
 
     if args.fail_under is not None and score["delivery"] < args.fail_under:
@@ -1490,4 +1690,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    finally:
+        PROGRESS.close()
